@@ -117,11 +117,47 @@ static BOOL streamControl(BOOL start) {
 }
 @end
 
-@interface RecordingPlayer : AVPlayerViewController
+@interface RecordingPlayer : UIViewController
 @property(nonatomic,strong) NSURL *movie;
+@property(nonatomic,strong) AVPlayerViewController *playerScreen;
+- (void)play;
 @end
 
 @implementation RecordingPlayer
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Full video";
+    self.view.backgroundColor = UIColor.blackColor;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"Back to Recordings" style:UIBarButtonItemStylePlain
+        target:self action:@selector(backToRecordings)];
+
+    self.playerScreen = [AVPlayerViewController new];
+    self.playerScreen.player = [AVPlayer playerWithURL:self.movie];
+    [self addChildViewController:self.playerScreen];
+    UIView *playerView = self.playerScreen.view;
+    playerView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:playerView];
+    UILayoutGuide *safeArea = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [playerView.topAnchor constraintEqualToAnchor:safeArea.topAnchor],
+        [playerView.bottomAnchor constraintEqualToAnchor:safeArea.bottomAnchor],
+        [playerView.leadingAnchor constraintEqualToAnchor:safeArea.leadingAnchor],
+        [playerView.trailingAnchor constraintEqualToAnchor:safeArea.trailingAnchor]
+    ]];
+    [self.playerScreen didMoveToParentViewController:self];
+}
+
+- (void)play {
+    [self.playerScreen.player play];
+}
+
+- (void)backToRecordings {
+    [self.playerScreen.player pause];
+    [self.playerScreen.player replaceCurrentItemWithPlayerItem:nil];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
 - (void)dealloc {
     if (_movie) [NSFileManager.defaultManager removeItemAtURL:_movie error:NULL];
 }
@@ -154,14 +190,15 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
 
 @implementation PreviewAudio {
     AudioQueueRef _queue;
-    dispatch_semaphore_t _slots;
+    dispatch_semaphore_t _completedBuffers;
+    NSUInteger _pendingBuffers;
     BOOL _started;
     BOOL _sessionActive;
 }
 
 - (instancetype)init {
     self = [super init];
-    if (self) _slots = dispatch_semaphore_create(16);
+    if (self) _completedBuffers = dispatch_semaphore_create(0);
     return self;
 }
 
@@ -184,7 +221,7 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
         .mFramesPerPacket = 1024,
         .mChannelsPerFrame = channels
     };
-    if (AudioQueueNewOutput(&format, previewAudioPlayed, (__bridge void *)_slots, NULL, NULL, 0, &_queue) != noErr) return NO;
+    if (AudioQueueNewOutput(&format, previewAudioPlayed, (__bridge void *)_completedBuffers, NULL, NULL, 0, &_queue) != noErr) return NO;
     uint8_t config[] = {(uint8_t)((profile << 3) | (rateIndex >> 1)),
         (uint8_t)(((rateIndex & 1) << 7) | (channels << 3))};
     AudioQueueSetProperty(_queue, kAudioQueueProperty_MagicCookie, config, sizeof(config));
@@ -199,7 +236,13 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     if (frameLength <= headerLength || frameLength > payload.length) return NO;
     if (!_queue && ![self configureWithProfile:(bytes[2] >> 6) + 1
                  rateIndex:(bytes[2] >> 2) & 15 channels:((bytes[2] & 1) << 2) | (bytes[3] >> 6)]) return NO;
-    if (dispatch_semaphore_wait(_slots, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC))) return NO;
+    while (_pendingBuffers && dispatch_semaphore_wait(_completedBuffers, DISPATCH_TIME_NOW) == 0) {
+        _pendingBuffers--;
+    }
+    if (_pendingBuffers >= 16) {
+        if (dispatch_semaphore_wait(_completedBuffers, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC))) return NO;
+        _pendingBuffers--;
+    }
     unsigned packetLength = frameLength - headerLength;
     AudioQueueBufferRef buffer = NULL;
     OSStatus status = AudioQueueAllocateBuffer(_queue, packetLength, &buffer);
@@ -210,10 +253,8 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
         status = AudioQueueEnqueueBuffer(_queue, buffer, 1, &packet);
         if (status != noErr) AudioQueueFreeBuffer(_queue, buffer);
     }
-    if (status != noErr) {
-        dispatch_semaphore_signal(_slots);
-        return NO;
-    }
+    if (status != noErr) return NO;
+    _pendingBuffers++;
     if (!_started) _started = AudioQueueStart(_queue, NULL) == noErr;
     return _started;
 }
@@ -221,8 +262,9 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
 - (void)finish {
     if (_started) {
         AudioQueueStop(_queue, false);
-        for (NSUInteger slot = 0; slot < 16; slot++) {
-            if (dispatch_semaphore_wait(_slots, dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC))) break;
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC);
+        while (_pendingBuffers && dispatch_semaphore_wait(_completedBuffers, deadline) == 0) {
+            _pendingBuffers--;
         }
     }
 }
@@ -243,7 +285,7 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     self.title = @"Recording preview";
     self.view.backgroundColor = UIColor.blackColor;
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(closePreview)];
+        initWithTitle:@"Back to Recordings" style:UIBarButtonItemStylePlain target:self action:@selector(closePreview)];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:@"Full video" style:UIBarButtonItemStylePlain target:self action:@selector(fullVideo)];
     self.picture = [UIImageView new];
@@ -341,9 +383,14 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
             if (![self readBytes:payload.mutableBytes length:length socket:socketFD]) break;
 
             dispatch_semaphore_t slots = type == 0 ? videoSlots : audioSlots;
-            while (!self.stopped &&
-                   dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {}
-            if (self.stopped) break;
+            BOOL acquired = NO;
+            while (!self.stopped && !acquired) {
+                acquired = dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) == 0;
+            }
+            if (self.stopped) {
+                if (acquired) dispatch_semaphore_signal(slots);
+                break;
+            }
 
             if (type == 0) {
                 receivedVideo = YES;
@@ -538,8 +585,9 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
                 }
                 RecordingPlayer *screen = [RecordingPlayer new];
                 screen.movie = movie;
-                screen.player = [AVPlayer playerWithURL:movie];
-                [self presentViewController:screen animated:YES completion:^{ [screen.player play]; }];
+                UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:screen];
+                navigation.modalPresentationStyle = UIModalPresentationFullScreen;
+                [self presentViewController:navigation animated:YES completion:^{ [screen play]; }];
             }];
         });
     }];

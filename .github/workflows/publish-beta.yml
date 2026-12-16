@@ -1,0 +1,56 @@
+name: Publish Bandit Pocket public beta
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-beta.yml']
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-bandit-pocket-beta
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: v0.1.0-beta.1
+    steps:
+      - name: Verify and publish the tested IPA
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists."
+            exit 0
+          fi
+          gh run download 49778589239 --repo "$GITHUB_REPOSITORY" --name BanditPocket-unsigned
+          echo '92add3b559047b9213e1285c445d02bebef0c08a8cb465f66363a654fcd7f994  BanditPocket.ipa' | sha256sum --check
+          unzip -t BanditPocket.ipa
+          cat > release-notes.md <<'NOTES'
+          Bandit Pocket is an independent, free iPhone app for the TomTom Bandit action camera.
+
+          - View the camera live over Wi-Fi.
+          - Stream saved recordings with audio.
+          - Choose **Full video** to download and play the original recording.
+
+          ### Installation
+
+          Requires iOS 17 or later and a TomTom Bandit with camera API v2.
+
+          1. Download **BanditPocket.ipa** from Assets and save it to Files.
+          2. Set up [AltStore Classic on Windows](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows). Keep AltServer running and connect the unlocked iPhone over USB, or use the same local network.
+          3. In AltStore, open **My Apps**, tap **+**, and select **BanditPocket.ipa**. A free Apple Account requires refreshing the installation every seven days.
+          4. After installation, connect the iPhone to the Bandit's Wi-Fi. In Bandit Pocket, tap **Connect to Bandit** and allow Local Network access. Open **Recordings** to play a saved clip.
+
+          Only one device can use the camera's live viewfinder at a time. This beta was tested on one physical Bandit and iPhone. Report issues with the iOS version, camera firmware if known, and steps to reproduce.
+          NOTES
+          gh release create "$RELEASE_TAG" BanditPocket.ipa \
+            --repo "$GITHUB_REPOSITORY" \
+            --target 6eaee8ade7f65f2922651c4b039a1d85eec6d048 \
+            --title "Bandit Pocket 0.1.0 Beta 1" \
+            --notes-file release-notes.md \
+            --prerelease

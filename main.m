@@ -276,6 +276,50 @@ static NSNumber *finiteNumber(id value) {
     return [value isKindOfClass:NSNumber.class] && isfinite([value doubleValue]) ? value : nil;
 }
 
+typedef struct { double x, y, z; } GVector;
+static GVector gSubtract(GVector a, GVector b) {
+    return (GVector){a.x - b.x, a.y - b.y, a.z - b.z};
+}
+
+static GVector gScale(GVector v, double factor) {
+    return (GVector){v.x * factor, v.y * factor, v.z * factor};
+}
+
+static double gDot(GVector a, GVector b) {
+    return a.x*b.x + a.y*b.y + a.z*b.z;
+}
+
+static GVector gCross(GVector a, GVector b) {
+    return (GVector){a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
+}
+
+static BOOL gAxes(GVector still, GVector accelerating, GVector *forward, GVector *side) {
+    double gravity = sqrt(gDot(still, still));
+    if (gravity < 0.7 || gravity > 1.3) return NO;
+    GVector vertical = gScale(still, 1/gravity);
+    GVector change = gSubtract(accelerating, still);
+    GVector horizontal = gSubtract(change, gScale(vertical, gDot(change, vertical)));
+    double magnitude = sqrt(gDot(horizontal, horizontal));
+    if (magnitude < 0.08) return NO;
+    *forward = gScale(horizontal, 1/magnitude);
+    *side = gCross(vertical, *forward);
+    return YES;
+}
+
+static BOOL readGVector(id value, GVector *result) {
+    if (![value isKindOfClass:NSArray.class] || [value count] != 3) return NO;
+    NSNumber *x = finiteNumber(value[0]), *y = finiteNumber(value[1]), *z = finiteNumber(value[2]);
+    if (!x || !y || !z) return NO;
+    *result = (GVector){x.doubleValue, y.doubleValue, z.doubleValue};
+    return YES;
+}
+
+static NSArray *storeGVector(GVector v) {
+    return @[@(v.x), @(v.y), @(v.z)];
+}
+
+static NSString *const gCalibrationKey = @"BanditRallyGCalibration";
+
 static void collectTelemetry(id input, NSMutableArray *speed, NSMutableArray *acceleration, NSUInteger depth) {
     if (depth > 5) return;
     if ([input isKindOfClass:NSArray.class]) {
@@ -308,6 +352,7 @@ static void collectTelemetry(id input, NSMutableArray *speed, NSMutableArray *ac
     id vectors = row[@"accel_mg"];
     if ([vectors isKindOfClass:NSArray.class]) {
         double sum = 0;
+        GVector axes = {0};
         NSUInteger count = 0;
         for (id vector in vectors) {
             if (![vector isKindOfClass:NSArray.class] || [vector count] != 3) continue;
@@ -316,9 +361,15 @@ static void collectTelemetry(id input, NSMutableArray *speed, NSMutableArray *ac
             double load = hypot(hypot(x.doubleValue, y.doubleValue), z.doubleValue) / 1000.0;
             if (!isfinite(load)) continue;
             sum += load;
+            axes.x += x.doubleValue / 1000.0;
+            axes.y += y.doubleValue / 1000.0;
+            axes.z += z.doubleValue / 1000.0;
             count++;
         }
-        if (count) [acceleration addObject:@{@"time":time, @"value":@(sum / count)}];
+        if (count) {
+            [acceleration addObject:@{@"time":time, @"value":@(sum / count),
+                @"vector":storeGVector(gScale(axes, 1.0/count))}];
+        }
     }
 }
 
@@ -340,7 +391,7 @@ static NSArray *telemetryFromData(NSData *data) {
     return @[speed, acceleration];
 }
 
-static NSNumber *telemetryValue(NSArray<NSDictionary *> *series, NSTimeInterval position) {
+static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInterval position) {
     NSUInteger left = 0, right = series.count;
     while (left < right) {
         NSUInteger middle = left + (right - left) / 2;
@@ -348,7 +399,7 @@ static NSNumber *telemetryValue(NSArray<NSDictionary *> *series, NSTimeInterval 
         else right = middle;
     }
     if (left == 0 || position - [series[left - 1][@"time"] doubleValue] > 3) return nil;
-    return finiteNumber(series[left - 1][@"value"]);
+    return series[left - 1];
 }
 
 @interface ClipPreview : UIViewController
@@ -365,6 +416,9 @@ static NSNumber *telemetryValue(NSArray<NSDictionary *> *series, NSTimeInterval 
 @property(nonatomic,copy) NSArray *telemetry;
 @property(nonatomic) NSInteger telemetryTick;
 @property(nonatomic) NSTimeInterval shownPosition;
+@property(nonatomic,copy) NSArray *pendingBaseline;
+@property(nonatomic,copy) NSDictionary *gCalibration;
+@property(nonatomic,strong) UIButton *calibrationButton;
 @property(nonatomic,strong) UIImageView *picture;
 @property(nonatomic,strong) UILabel *message;
 @end
@@ -403,7 +457,12 @@ static NSNumber *telemetryValue(NSArray<NSDictionary *> *series, NSTimeInterval 
     self.telemetryLabel.textAlignment = NSTextAlignmentCenter;
     self.telemetryLabel.numberOfLines = 0;
     self.telemetryTick = -1;
-    UIStackView *layout = [[UIStackView alloc] initWithArrangedSubviews:@[self.picture,self.telemetryLabel,self.message,self.progress,self.timeLabel]];
+    self.gCalibration = [NSUserDefaults.standardUserDefaults dictionaryForKey:gCalibrationKey];
+    self.calibrationButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.calibrationButton setTitle:@"Calibrate G" forState:UIControlStateNormal];
+    [self.calibrationButton addTarget:self action:@selector(calibrateG) forControlEvents:UIControlEventTouchUpInside];
+    self.calibrationButton.hidden = YES;
+    UIStackView *layout = [[UIStackView alloc] initWithArrangedSubviews:@[self.picture,self.telemetryLabel,self.calibrationButton,self.message,self.progress,self.timeLabel]];
     layout.axis = UILayoutConstraintAxisVertical;
     layout.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:layout];
@@ -454,11 +513,80 @@ static NSNumber *telemetryValue(NSArray<NSDictionary *> *series, NSTimeInterval 
     NSInteger tick = (NSInteger)(position * 5);
     if (tick == self.telemetryTick) return;
     self.telemetryTick = tick;
-    NSNumber *speed = telemetryValue(speedSamples, position);
-    NSNumber *load = telemetryValue(loadSamples, position);
+    NSNumber *speed = finiteNumber(telemetrySample(speedSamples, position)[@"value"]);
+    NSDictionary *sample = telemetrySample(loadSamples, position);
+    NSNumber *load = finiteNumber(sample[@"value"]);
     NSString *speedText = speed ? [NSString stringWithFormat:@"%.0f", speed.doubleValue] : @"—";
     NSString *loadText = load ? [NSString stringWithFormat:@"%.2f", load.doubleValue] : @"—";
-    self.telemetryLabel.text = [NSString stringWithFormat:@"GPS %@ km/h   ·   Total %@ g", speedText, loadText];
+    self.calibrationButton.hidden = loadSamples.count == 0;
+    NSString *braking = @"—", *cornering = @"—";
+    GVector current, baseline, forward, side;
+    if (readGVector(sample[@"vector"], &current) &&
+        readGVector(self.gCalibration[@"baseline"], &baseline) &&
+        readGVector(self.gCalibration[@"forward"], &forward) &&
+        readGVector(self.gCalibration[@"side"], &side)) {
+        GVector relative = gSubtract(current, baseline);
+        braking = [NSString stringWithFormat:@"%.2f", MAX(0, -gDot(relative, forward))];
+        cornering = [NSString stringWithFormat:@"%.2f", fabs(gDot(relative, side))];
+    }
+    self.telemetryLabel.text = [NSString stringWithFormat:
+        @"GPS %@ km/h   ·   Total %@ g\nBraking %@ g   ·   Cornering %@ g", speedText, loadText, braking, cornering];
+}
+
+- (void)showCalibrationMessage:(NSString *)message {
+    UIAlertController *help = [UIAlertController alertControllerWithTitle:@"G calibration" message:message
+        preferredStyle:UIAlertControllerStyleAlert];
+    [help addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:help animated:YES completion:nil];
+}
+
+- (void)calibrateG {
+    // Capture the selected frame now, since playback may advance while the dialog is open.
+    NSDictionary *sample = telemetrySample(self.telemetry[1], self.shownPosition);
+    GVector current;
+    if (!readGVector(sample[@"vector"], &current)) {
+        [self showCalibrationMessage:@"No accelerometer reading at this point. Move the slider slightly and try again."];
+        return;
+    }
+    if (!self.pendingBaseline) {
+        UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Set stationary point"
+            message:@"Use a moment when the car is stopped on level ground. Keep the camera in the same mount for both steps."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        __weak typeof(self) weakSelf = self;
+        [prompt addAction:[UIAlertAction actionWithTitle:@"Use this point" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            ClipPreview *preview = weakSelf;
+            preview.pendingBaseline = storeGVector(current);
+            [preview.calibrationButton setTitle:@"Set straight acceleration" forState:UIControlStateNormal];
+        }]];
+        [self presentViewController:prompt animated:YES completion:nil];
+        return;
+    }
+    GVector baseline, forward, side;
+    if (!readGVector(self.pendingBaseline, &baseline) || !gAxes(baseline, current, &forward, &side)) {
+        [self showCalibrationMessage:@"Choose a moment when the car is clearly accelerating in a straight line on level ground."];
+        return;
+    }
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Set forward direction"
+        message:@"Confirm the car is accelerating straight ahead at this point."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Start over" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        ClipPreview *preview = weakSelf;
+        preview.pendingBaseline = nil;
+        [preview.calibrationButton setTitle:@"Calibrate G" forState:UIControlStateNormal];
+    }]];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Save calibration" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        ClipPreview *preview = weakSelf;
+        preview.gCalibration = @{@"baseline":storeGVector(baseline), @"forward":storeGVector(forward), @"side":storeGVector(side)};
+        [NSUserDefaults.standardUserDefaults setObject:preview.gCalibration forKey:gCalibrationKey];
+        preview.pendingBaseline = nil;
+        [preview.calibrationButton setTitle:@"Calibrate G" forState:UIControlStateNormal];
+        preview.telemetryTick = -1;
+        [preview showTelemetryAt:preview.shownPosition];
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
 }
 
 - (void)viewDidDisappear:(BOOL)animated {

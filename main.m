@@ -421,6 +421,10 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
 @property(nonatomic,strong) UIButton *calibrationButton;
 @property(nonatomic,strong) UIImageView *picture;
 @property(nonatomic,strong) UILabel *message;
+@property(nonatomic,strong) UIButton *playbackButton;
+@property(nonatomic) BOOL playing;
+@property(nonatomic) BOOL reachedEnd;
+@property(nonatomic) BOOL frameReady;
 @end
 
 @implementation ClipPreview
@@ -462,7 +466,12 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     [self.calibrationButton setTitle:@"Calibrate G" forState:UIControlStateNormal];
     [self.calibrationButton addTarget:self action:@selector(calibrateG) forControlEvents:UIControlEventTouchUpInside];
     self.calibrationButton.hidden = YES;
-    UIStackView *layout = [[UIStackView alloc] initWithArrangedSubviews:@[self.picture,self.telemetryLabel,self.calibrationButton,self.message,self.progress,self.timeLabel]];
+    self.playbackButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.playbackButton addTarget:self action:@selector(togglePlayback) forControlEvents:UIControlEventTouchUpInside];
+    [self.playbackButton.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    UIStackView *layout = [[UIStackView alloc] initWithArrangedSubviews:@[
+        self.picture,self.telemetryLabel,self.calibrationButton,self.message,self.progress,self.timeLabel,self.playbackButton
+    ]];
     layout.axis = UILayoutConstraintAxisVertical;
     layout.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:layout];
@@ -475,7 +484,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(background:)
         name:UIApplicationDidEnterBackgroundNotification object:nil];
-    [self startAtOffset:0];
+    [self startAtOffset:0 singleFrame:NO];
     [self loadTelemetry];
 }
 
@@ -519,6 +528,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     NSString *speedText = speed ? [NSString stringWithFormat:@"%.0f", speed.doubleValue] : @"—";
     NSString *loadText = load ? [NSString stringWithFormat:@"%.2f", load.doubleValue] : @"—";
     self.calibrationButton.hidden = loadSamples.count == 0;
+    self.calibrationButton.enabled = self.frameReady;
     NSString *braking = @"—", *cornering = @"—";
     GVector current, baseline, forward, side;
     if (readGVector(sample[@"vector"], &current) &&
@@ -548,6 +558,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
         [self showCalibrationMessage:@"No accelerometer reading at this point. Move the slider slightly and try again."];
         return;
     }
+    if (self.playing) [self togglePlayback];
     if (!self.pendingBaseline) {
         UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Set stationary point"
             message:@"Use a moment when the car is stopped on level ground. Keep the camera in the same mount for both steps."
@@ -597,7 +608,8 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
 
 - (void)background:(NSNotification *)notification {
     self.playbackGeneration++;
-    self.message.text = @"Preview stopped. Move the slider or reopen the clip to play again.";
+    [self setPlaybackActive:NO];
+    self.message.text = @"Paused.";
 }
 
 - (void)closePreview {
@@ -635,15 +647,34 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
 
 - (void)seek:(UISlider *)slider {
     NSTimeInterval lastFrame = MAX(0, self.duration - 1.0 / self.frameRate);
-    [self startAtOffset:MIN(slider.value, lastFrame)];
+    [self startAtOffset:MIN(slider.value, lastFrame) singleFrame:!self.playing];
 }
 
-- (void)startAtOffset:(NSTimeInterval)offset {
+- (void)setPlaybackActive:(BOOL)playing {
+    self.playing = playing;
+    [self.playbackButton setTitle:(playing ? @"Pause" : @"Play") forState:UIControlStateNormal];
+}
+
+- (void)togglePlayback {
+    if (self.playing) {
+        self.playbackGeneration++;
+        [self setPlaybackActive:NO];
+        self.message.text = @"Paused.";
+        return;
+    }
+    [self startAtOffset:(self.reachedEnd ? 0 : self.shownPosition) singleFrame:NO];
+}
+
+- (void)startAtOffset:(NSTimeInterval)offset singleFrame:(BOOL)singleFrame {
+    [self setPlaybackActive:!singleFrame];
+    self.reachedEnd = NO;
+    self.frameReady = NO;
+    self.calibrationButton.enabled = NO;
     NSUInteger generation = ++self.playbackGeneration;
     self.displayedSecond = -1;
     [self showPosition:offset];
     self.message.text = offset > 0 ? @"Seeking…" : @"Connecting to the camera…";
-    dispatch_async(previewQueue(), ^{ [self receivePreviewAtOffset:offset generation:generation]; });
+    dispatch_async(previewQueue(), ^{ [self receivePreviewAtOffset:offset generation:generation singleFrame:singleFrame]; });
 }
 
 - (BOOL)readBytes:(void *)buffer length:(size_t)length socket:(int)socketFD generation:(NSUInteger)generation {
@@ -663,7 +694,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     return length == 0;
 }
 
-- (NSString *)playFramesFromSocket:(int)socketFD offset:(NSTimeInterval)offset generation:(NSUInteger)generation {
+- (NSString *)playFramesFromSocket:(int)socketFD offset:(NSTimeInterval)offset generation:(NSUInteger)generation singleFrame:(BOOL)singleFrame {
     dispatch_queue_t videoQueue = dispatch_queue_create("camera.preview-video", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_t audioQueue = dispatch_queue_create("camera.preview-audio", DISPATCH_QUEUE_SERIAL);
     dispatch_semaphore_t videoSlots = dispatch_semaphore_create(45);
@@ -694,6 +725,21 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
             NSMutableData *payload = [NSMutableData dataWithLength:length];
             if (![self readBytes:payload.mutableBytes length:length socket:socketFD generation:generation]) break;
 
+            if (singleFrame) {
+                if (type == 1) continue;
+                UIImage *frame = [UIImage imageWithData:payload];
+                if (!frame) continue;
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    if (self.playbackGeneration == generation) {
+                        self.picture.image = frame;
+                        self.frameReady = YES;
+                        self.telemetryTick = -1;
+                        [self showPosition:offset];
+                    }
+                });
+                return @"Paused.";
+            }
+
             dispatch_semaphore_t slots = type == 0 ? videoSlots : audioSlots;
             BOOL acquired = NO;
             while (self.playbackGeneration == generation && !acquired) {
@@ -717,6 +763,8 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
                             dispatch_sync(dispatch_get_main_queue(), ^{
                                 if (self.playbackGeneration == generation) {
                                     self.picture.image = frame;
+                                    if (!self.frameReady) self.telemetryTick = -1;
+                                    self.frameReady = YES;
                                     [self showPosition:position];
                                     self.message.text = @"Streaming recording";
                                 }
@@ -756,7 +804,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     return NO;
 }
 
-- (void)receivePreviewAtOffset:(NSTimeInterval)offset generation:(NSUInteger)generation {
+- (void)receivePreviewAtOffset:(NSTimeInterval)offset generation:(NSUInteger)generation singleFrame:(BOOL)singleFrame {
     if (self.playbackGeneration != generation) return;
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     int connection = -1;
@@ -788,7 +836,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
                     close(connection);
                     connection = -1;
                 }
-                if (connection >= 0) message = [self playFramesFromSocket:connection offset:offset generation:generation];
+                if (connection >= 0) message = [self playFramesFromSocket:connection offset:offset generation:generation singleFrame:singleFrame];
             }
         }
         if (connection >= 0) close(connection);
@@ -799,8 +847,14 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.playbackGeneration == generation) {
+            [self setPlaybackActive:NO];
             self.message.text = message;
-            if (self.duration > 0 && [message isEqualToString:@"Preview ended."]) [self showPosition:self.duration];
+            self.reachedEnd = [message isEqualToString:@"Preview ended."];
+            if (self.duration > 0 && self.reachedEnd) {
+                self.progress.value = self.duration;
+                self.timeLabel.text = [NSString stringWithFormat:@"%@ / %@",
+                    [self timeString:self.duration], [self timeString:self.duration]];
+            }
         }
     });
 }

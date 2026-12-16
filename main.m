@@ -230,6 +230,7 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
 
 @interface ClipPreview : UIViewController
 @property(nonatomic,copy) NSString *clipID;
+@property(nonatomic) double frameRate;
 @property(nonatomic,copy) dispatch_block_t openOriginal;
 @property(atomic) BOOL stopped;
 @property(nonatomic,strong) UIImageView *picture;
@@ -310,11 +311,19 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
 }
 
 - (NSString *)playFramesFromSocket:(int)socketFD {
-    uint32_t firstPTS = 0;
-    NSTimeInterval playbackStart = 0;
-    BOOL displayed = NO;
-    BOOL audioPlaying = NO;
+    dispatch_queue_t videoQueue = dispatch_queue_create("camera.preview-video", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t audioQueue = dispatch_queue_create("camera.preview-audio", DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t videoSlots = dispatch_semaphore_create(45);
+    dispatch_semaphore_t audioSlots = dispatch_semaphore_create(90);
     PreviewAudio *audio = [PreviewAudio new];
+    NSTimeInterval frameInterval = 1.0 / self.frameRate;
+    __block NSTimeInterval nextFrame = 0;
+    uint32_t firstAudioPTS = 0;
+    NSTimeInterval firstAudioTime = 0;
+    NSTimeInterval startTime = NSProcessInfo.processInfo.systemUptime + 0.25;
+    BOOL receivedVideo = NO;
+    BOOL finished = NO;
+
     while (!self.stopped) {
         @autoreleasepool {
             uint8_t header[20];
@@ -323,48 +332,67 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
             uint32_t length = previewWord(header + 8);
             uint32_t pts = previewWord(header + 12);
             if (type == 127) continue;
-            if (type == 128 && displayed) {
-                [audio finish];
-                return @"Preview ended.";
+            if (type == 128) {
+                finished = YES;
+                break;
             }
-            if ((type != 0 && type != 1) || !length || length > 4 * 1024 * 1024) break;
+            if ((type != 0 && type != 1) || !length || length > 1024 * 1024) break;
             NSMutableData *payload = [NSMutableData dataWithLength:length];
             if (![self readBytes:payload.mutableBytes length:length socket:socketFD]) break;
-            NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-            if (!playbackStart || pts < firstPTS) {
-                firstPTS = pts;
-                playbackStart = now + 0.10;
-            }
-            NSTimeInterval frameTime = (pts - firstPTS) / 90000.0;
-            NSTimeInterval target = playbackStart + frameTime;
-            if (target - now < -0.5 || target - now > 2) {
-                playbackStart = now - frameTime;
-                target = now;
-            }
-            // Give the decoder a little audio ahead of the display deadline.
-            if (type == 1) target -= 0.08;
-            NSTimeInterval delay = target - now;
-            while (delay > 0 && !self.stopped) {
-                [NSThread sleepForTimeInterval:MIN(0.05, delay)];
-                delay = target - NSProcessInfo.processInfo.systemUptime;
-            }
+
+            dispatch_semaphore_t slots = type == 0 ? videoSlots : audioSlots;
+            while (!self.stopped &&
+                   dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {}
             if (self.stopped) break;
-            if (type == 1) {
-                if ([audio enqueue:payload]) audioPlaying = YES;
-                continue;
-            }
-            UIImage *frame = [UIImage imageWithData:payload];
-            if (!frame) continue;
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                if (!self.stopped) {
-                    self.picture.image = frame;
-                    self.message.text = audioPlaying ? @"Streaming recording" : @"Recording preview";
+
+            if (type == 0) {
+                receivedVideo = YES;
+                dispatch_async(videoQueue, ^{
+                    @autoreleasepool {
+                        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+                        if (!nextFrame) nextFrame = MAX(startTime, now);
+                        if (nextFrame < now - 0.15) nextFrame = now;
+                        UIImage *frame = self.stopped ? nil : [UIImage imageWithData:payload];
+                        if (frame && [self waitForPreviewTime:nextFrame]) {
+                            dispatch_sync(dispatch_get_main_queue(), ^{
+                                if (!self.stopped) {
+                                    self.picture.image = frame;
+                                    self.message.text = @"Streaming recording";
+                                }
+                            });
+                        }
+                        nextFrame += frameInterval;
+                        dispatch_semaphore_signal(slots);
+                    }
+                });
+            } else {
+                if (!firstAudioTime || pts < firstAudioPTS) {
+                    firstAudioPTS = pts;
+                    firstAudioTime = MAX(startTime, NSProcessInfo.processInfo.systemUptime);
                 }
-            });
-            displayed = YES;
+                NSTimeInterval target = firstAudioTime + (pts - firstAudioPTS) / 90000.0;
+                dispatch_async(audioQueue, ^{
+                    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+                    // Keep malformed timing from stalling a valid audio stream.
+                    if (!self.stopped && (target - now > 1.0 || [self waitForPreviewTime:target])) [audio enqueue:payload];
+                    dispatch_semaphore_signal(slots);
+                });
+            }
         }
     }
+    dispatch_sync(videoQueue, ^{});
+    dispatch_sync(audioQueue, ^{ if (finished && !self.stopped) [audio finish]; });
+    if (finished && receivedVideo) return @"Preview ended.";
     return @"Preview unavailable. Tap Full video to download and play the recording.";
+}
+
+- (BOOL)waitForPreviewTime:(NSTimeInterval)target {
+    while (!self.stopped) {
+        NSTimeInterval remaining = target - NSProcessInfo.processInfo.systemUptime;
+        if (remaining <= 0) return YES;
+        [NSThread sleepForTimeInterval:MIN(0.025, remaining)];
+    }
+    return NO;
 }
 
 - (void)receivePreview {
@@ -460,6 +488,14 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     NSString *clipID = self.clips[index.row][@"id"];
     ClipPreview *preview = [ClipPreview new];
     preview.clipID = clipID;
+    NSDictionary *clip = self.clips[index.row];
+    NSNumber *recordedRate = [clip[@"framerate_fps"] isKindOfClass:NSNumber.class] ? clip[@"framerate_fps"] : nil;
+    double framesPerSecond = recordedRate.doubleValue ?: 30;
+    if ([clip[@"mode"] isEqual:@"slow_motion"]) {
+        NSDictionary *slowdown = @{@"1080p":@2, @"720p":@4, @"wvga":@6};
+        framesPerSecond /= [slowdown[clip[@"resolution"] ?: @""] doubleValue] ?: 1;
+    }
+    preview.frameRate = MAX(1, MIN(framesPerSecond, 30));
     __weak typeof(self) weakSelf = self;
     preview.openOriginal = ^{ [weakSelf downloadRecording:clipID]; };
     UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:preview];

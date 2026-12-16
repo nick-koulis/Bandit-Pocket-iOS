@@ -7,6 +7,7 @@
 #import <unistd.h>
 #import <poll.h>
 #import <errno.h>
+#import <math.h>
 #import "Frames.h"
 
 static NSString *const host = @"192.168.1.101";
@@ -274,7 +275,11 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
 @property(nonatomic,copy) NSString *clipID;
 @property(nonatomic) double frameRate;
 @property(nonatomic,copy) dispatch_block_t openOriginal;
-@property(atomic) BOOL stopped;
+@property(atomic) NSUInteger playbackGeneration;
+@property(nonatomic) NSTimeInterval duration;
+@property(nonatomic,strong) UISlider *progress;
+@property(nonatomic,strong) UILabel *timeLabel;
+@property(nonatomic) NSInteger displayedSecond;
 @property(nonatomic,strong) UIImageView *picture;
 @property(nonatomic,strong) UILabel *message;
 @end
@@ -296,7 +301,17 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     self.message.textAlignment = NSTextAlignmentCenter;
     self.message.textColor = UIColor.whiteColor;
     self.message.numberOfLines = 0;
-    UIStackView *layout = [[UIStackView alloc] initWithArrangedSubviews:@[self.picture,self.message]];
+    self.progress = [UISlider new];
+    self.progress.maximumValue = self.duration > 0 ? self.duration : 1;
+    self.progress.enabled = self.duration > 0;
+    self.progress.continuous = NO;
+    self.progress.accessibilityLabel = @"Playback position";
+    [self.progress addTarget:self action:@selector(seek:) forControlEvents:UIControlEventValueChanged];
+    self.timeLabel = [UILabel new];
+    self.timeLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+    self.timeLabel.textColor = UIColor.lightGrayColor;
+    self.timeLabel.textAlignment = NSTextAlignmentCenter;
+    UIStackView *layout = [[UIStackView alloc] initWithArrangedSubviews:@[self.picture,self.message,self.progress,self.timeLabel]];
     layout.axis = UILayoutConstraintAxisVertical;
     layout.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:layout];
@@ -309,36 +324,68 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(background:)
         name:UIApplicationDidEnterBackgroundNotification object:nil];
-    dispatch_async(previewQueue(), ^{ [self receivePreview]; });
+    [self startAtOffset:0];
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
-    self.stopped = YES;
+    self.playbackGeneration++;
 }
 
 - (void)background:(NSNotification *)notification {
-    self.stopped = YES;
-    self.message.text = @"Preview stopped. Close and reopen to play again.";
+    self.playbackGeneration++;
+    self.message.text = @"Preview stopped. Move the slider or reopen the clip to play again.";
 }
 
 - (void)closePreview {
-    self.stopped = YES;
+    self.playbackGeneration++;
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)fullVideo {
-    self.stopped = YES;
+    self.playbackGeneration++;
     dispatch_block_t original = self.openOriginal;
     [self dismissViewControllerAnimated:YES completion:^{
         dispatch_async(previewQueue(), ^{ dispatch_async(dispatch_get_main_queue(), original); });
     }];
 }
 
-- (BOOL)readBytes:(void *)buffer length:(size_t)length socket:(int)socketFD {
+- (NSString *)timeString:(NSTimeInterval)seconds {
+    NSInteger whole = (NSInteger)MAX(0, seconds);
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)(whole / 60), (long)(whole % 60)];
+}
+
+- (void)showPosition:(NSTimeInterval)seconds {
+    if (self.progress.isTracking) return;
+    NSTimeInterval position = self.duration > 0 ? MIN(seconds, self.duration) : seconds;
+    if (self.duration > 0) self.progress.value = position;
+    NSInteger whole = (NSInteger)position;
+    if (self.displayedSecond == whole) return;
+    self.displayedSecond = whole;
+    NSString *elapsed = [self timeString:position];
+    self.progress.accessibilityValue = elapsed;
+    self.timeLabel.text = self.duration > 0
+        ? [NSString stringWithFormat:@"%@ / %@", elapsed, [self timeString:self.duration]]
+        : elapsed;
+}
+
+- (void)seek:(UISlider *)slider {
+    NSTimeInterval lastFrame = MAX(0, self.duration - 1.0 / self.frameRate);
+    [self startAtOffset:MIN(slider.value, lastFrame)];
+}
+
+- (void)startAtOffset:(NSTimeInterval)offset {
+    NSUInteger generation = ++self.playbackGeneration;
+    self.displayedSecond = -1;
+    [self showPosition:offset];
+    self.message.text = offset > 0 ? @"Seeking…" : @"Connecting to the camera…";
+    dispatch_async(previewQueue(), ^{ [self receivePreviewAtOffset:offset generation:generation]; });
+}
+
+- (BOOL)readBytes:(void *)buffer length:(size_t)length socket:(int)socketFD generation:(NSUInteger)generation {
     uint8_t *cursor = buffer;
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 8;
-    while (length && !self.stopped && NSProcessInfo.processInfo.systemUptime < deadline) {
+    while (length && self.playbackGeneration == generation && NSProcessInfo.processInfo.systemUptime < deadline) {
         struct pollfd descriptor = {.fd=socketFD, .events=POLLIN};
         int result = poll(&descriptor, 1, 250);
         if (result < 0 && errno != EINTR) return NO;
@@ -352,7 +399,7 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     return length == 0;
 }
 
-- (NSString *)playFramesFromSocket:(int)socketFD {
+- (NSString *)playFramesFromSocket:(int)socketFD offset:(NSTimeInterval)offset generation:(NSUInteger)generation {
     dispatch_queue_t videoQueue = dispatch_queue_create("camera.preview-video", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_t audioQueue = dispatch_queue_create("camera.preview-audio", DISPATCH_QUEUE_SERIAL);
     dispatch_semaphore_t videoSlots = dispatch_semaphore_create(45);
@@ -360,16 +407,17 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     PreviewAudio *audio = [PreviewAudio new];
     NSTimeInterval frameInterval = 1.0 / self.frameRate;
     __block NSTimeInterval nextFrame = 0;
+    __block NSUInteger presentedFrames = 0;
     uint32_t firstAudioPTS = 0;
     NSTimeInterval firstAudioTime = 0;
     NSTimeInterval startTime = NSProcessInfo.processInfo.systemUptime + 0.25;
     BOOL receivedVideo = NO;
     BOOL finished = NO;
 
-    while (!self.stopped) {
+    while (self.playbackGeneration == generation) {
         @autoreleasepool {
             uint8_t header[20];
-            if (![self readBytes:header length:sizeof(header) socket:socketFD]) break;
+            if (![self readBytes:header length:sizeof(header) socket:socketFD generation:generation]) break;
             uint32_t type = previewWord(header + 4);
             uint32_t length = previewWord(header + 8);
             uint32_t pts = previewWord(header + 12);
@@ -380,14 +428,14 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
             }
             if ((type != 0 && type != 1) || !length || length > 1024 * 1024) break;
             NSMutableData *payload = [NSMutableData dataWithLength:length];
-            if (![self readBytes:payload.mutableBytes length:length socket:socketFD]) break;
+            if (![self readBytes:payload.mutableBytes length:length socket:socketFD generation:generation]) break;
 
             dispatch_semaphore_t slots = type == 0 ? videoSlots : audioSlots;
             BOOL acquired = NO;
-            while (!self.stopped && !acquired) {
+            while (self.playbackGeneration == generation && !acquired) {
                 acquired = dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) == 0;
             }
-            if (self.stopped) {
+            if (self.playbackGeneration != generation) {
                 if (acquired) dispatch_semaphore_signal(slots);
                 break;
             }
@@ -399,11 +447,13 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
                         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
                         if (!nextFrame) nextFrame = MAX(startTime, now);
                         if (nextFrame < now - 0.15) nextFrame = now;
-                        UIImage *frame = self.stopped ? nil : [UIImage imageWithData:payload];
-                        if (frame && [self waitForPreviewTime:nextFrame]) {
+                        UIImage *frame = self.playbackGeneration != generation ? nil : [UIImage imageWithData:payload];
+                        if (frame && [self waitForPreviewTime:nextFrame generation:generation]) {
+                            NSTimeInterval position = offset + presentedFrames++ * frameInterval;
                             dispatch_sync(dispatch_get_main_queue(), ^{
-                                if (!self.stopped) {
+                                if (self.playbackGeneration == generation) {
                                     self.picture.image = frame;
+                                    [self showPosition:position];
                                     self.message.text = @"Streaming recording";
                                 }
                             });
@@ -421,20 +471,20 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
                 dispatch_async(audioQueue, ^{
                     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
                     // Keep malformed timing from stalling a valid audio stream.
-                    if (!self.stopped && (target - now > 1.0 || [self waitForPreviewTime:target])) [audio enqueue:payload];
+                    if (self.playbackGeneration == generation && (target - now > 1.0 || [self waitForPreviewTime:target generation:generation])) [audio enqueue:payload];
                     dispatch_semaphore_signal(slots);
                 });
             }
         }
     }
     dispatch_sync(videoQueue, ^{});
-    dispatch_sync(audioQueue, ^{ if (finished && !self.stopped) [audio finish]; });
+    dispatch_sync(audioQueue, ^{ if (finished && self.playbackGeneration == generation) [audio finish]; });
     if (finished && receivedVideo) return @"Preview ended.";
     return @"Preview unavailable. Tap Full video to download and play the recording.";
 }
 
-- (BOOL)waitForPreviewTime:(NSTimeInterval)target {
-    while (!self.stopped) {
+- (BOOL)waitForPreviewTime:(NSTimeInterval)target generation:(NSUInteger)generation {
+    while (self.playbackGeneration == generation) {
         NSTimeInterval remaining = target - NSProcessInfo.processInfo.systemUptime;
         if (remaining <= 0) return YES;
         [NSThread sleepForTimeInterval:MIN(0.025, remaining)];
@@ -442,8 +492,8 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     return NO;
 }
 
-- (void)receivePreview {
-    if (self.stopped) return;
+- (void)receivePreviewAtOffset:(NSTimeInterval)offset generation:(NSUInteger)generation {
+    if (self.playbackGeneration != generation) return;
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     int connection = -1;
     uint16_t port = 4010;
@@ -457,11 +507,13 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
                 .sin_port=htons(port), .sin_addr={.s_addr=htonl(INADDR_ANY)}};
             if (bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0) break;
         }
-        if (port <= 4099 && listen(listener, 1) == 0 && !self.stopped) {
+        if (port <= 4099 && listen(listener, 1) == 0 && self.playbackGeneration == generation) {
             requested = YES;
-            if (sendCameraCommand(@"preview", @{@"id":self.clipID, @"preview_port":@(port), @"preview_active":@YES})) {
+            NSMutableDictionary *command = [@{@"id":self.clipID, @"preview_port":@(port), @"preview_active":@YES} mutableCopy];
+            if (offset > 0) command[@"offset_secs"] = @(offset);
+            if (sendCameraCommand(@"preview", command)) {
                 NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 8;
-                while (!self.stopped && NSProcessInfo.processInfo.systemUptime < deadline) {
+                while (self.playbackGeneration == generation && NSProcessInfo.processInfo.systemUptime < deadline) {
                     struct pollfd descriptor = {.fd=listener, .events=POLLIN};
                     if (poll(&descriptor, 1, 250) <= 0 || !(descriptor.revents & POLLIN)) continue;
                     struct sockaddr_in peer = {0};
@@ -472,7 +524,7 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
                     close(connection);
                     connection = -1;
                 }
-                if (connection >= 0) message = [self playFramesFromSocket:connection];
+                if (connection >= 0) message = [self playFramesFromSocket:connection offset:offset generation:generation];
             }
         }
         if (connection >= 0) close(connection);
@@ -482,7 +534,10 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
         sendCameraCommand(@"preview", @{@"id":self.clipID, @"preview_port":@(port), @"preview_active":@NO});
     }
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!self.stopped) self.message.text = message;
+        if (self.playbackGeneration == generation) {
+            self.message.text = message;
+            if (self.duration > 0 && [message isEqualToString:@"Preview ended."]) [self showPosition:self.duration];
+        }
     });
 }
 @end
@@ -536,6 +591,11 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     ClipPreview *preview = [ClipPreview new];
     preview.clipID = clipID;
     NSDictionary *clip = self.clips[index.row];
+    id duration = clip[@"length_secs"];
+    if ([duration isKindOfClass:NSNumber.class]) {
+        double seconds = [duration doubleValue];
+        if (isfinite(seconds) && seconds > 0) preview.duration = seconds;
+    }
     NSNumber *recordedRate = [clip[@"framerate_fps"] isKindOfClass:NSNumber.class] ? clip[@"framerate_fps"] : nil;
     double framesPerSecond = recordedRate.doubleValue ?: 30;
     if ([clip[@"mode"] isEqual:@"slow_motion"]) {

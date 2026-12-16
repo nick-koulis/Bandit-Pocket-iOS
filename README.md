@@ -1,14 +1,21 @@
 # Bandit Pocket for iPhone
 
-This independent iOS 17+ viewer connects directly to a TomTom Bandit on its Wi-Fi. The camera must report API version 2. It uses the viewfinder protocol and media endpoints documented by TomTom in BanditCameraKit-iOS. Only one device can use the live viewfinder at a time.
+Bandit Pocket is a free, independent iPhone app for the TomTom Bandit action camera. See the live viewfinder, stream recordings with audio, and download the original recording when you need it.
 
-## Build with GitHub and install using Windows
+## Download and install
 
-1. Extract this archive and put the contents of the BanditPocket folder at the root of a dedicated GitHub repository. Include the hidden .github/workflows/ios.yml file.
-2. Open Actions → Build iPhone viewer. A push triggers a build, or select Run workflow. After a successful run, download BanditPocket-unsigned from Artifacts and extract BanditPocket.ipa. A macOS runner is required for this build. Check your account’s Actions minutes before starting.
-3. Install AltStore Classic on the iPhone using the official Windows instructions at https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows . With AltServer running and reachable, open AltStore Classic → My Apps → + and select the IPA from Files. Follow the signing and Developer Mode prompts. Free personal signing requires refreshing the installation every seven days.
-4. Close the live viewer on other devices, connect the iPhone to the Bandit’s Wi-Fi and open Bandit Pocket. Tap Connect to Bandit and allow Local Network access. Use Recordings to list and play clips. The Live tab stops its stream when you leave it or put the app in the background.
+1. [Download BanditPocket.ipa](https://github.com/nick-koulis/Bandit-Pocket-iOS/releases/download/v0.1.0-beta.1/BanditPocket.ipa) and save it to Files. Requires iOS 17 or later and a TomTom Bandit with camera API v2.
+2. Follow the [AltStore Classic setup for Windows](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows) or [macOS](https://faq.altstore.io/altstore-classic/how-to-install-altstore-macos).
+3. With AltServer running and the unlocked iPhone connected by USB or on the same local network, open **AltStore → My Apps → +** and select the IPA. For a free Apple Account, refresh the installation in AltStore every seven days.
+4. Join the camera’s Wi-Fi. In Bandit Pocket, tap **Connect to Bandit** and allow Local Network access. Open **Recordings** to stream a saved clip. Choose **Full video** to download and play the original.
 
-## Build directly on macOS
+Only one device can use the live viewfinder at a time. The Live tab stops the stream when you leave it or put the app in the background.
 
-Open BanditPocket.xcodeproj in Xcode, choose your personal team under Signing & Capabilities, set a unique bundle identifier and select your connected iPhone. Press Run.
+See the [beta release and installation notes](https://github.com/nick-koulis/Bandit-Pocket-iOS/releases/tag/v0.1.0-beta.1). For problems, [open an issue](https://github.com/nick-koulis/Bandit-Pocket-iOS/issues) with your iOS version, camera firmware if known, and steps to reproduce.
+
+## Build from source
+
+- **GitHub Actions:** Select **Actions → Build iPhone viewer → Run workflow**. After it succeeds, download the **BanditPocket-unsigned** artifact and extract its IPA.
+- **Xcode:** Open `BanditPocket.xcodeproj`, choose your team under **Signing & Capabilities**, set a unique bundle identifier, and select your connected iPhone. Press **Run**.
+
+The app uses the protocols documented in [TomTom’s BanditCameraKit-iOS](https://github.com/tomtom-international/BanditCameraKit-iOS).

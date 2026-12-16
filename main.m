@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <AVKit/AVKit.h>
 #import <AVFoundation/AVFoundation.h>
+@import AudioToolbox;
 #import <arpa/inet.h>
 #import <sys/socket.h>
 #import <unistd.h>
@@ -140,6 +141,93 @@ static dispatch_queue_t previewQueue(void) {
     return queue;
 }
 
+// Preview audio arrives as ADTS-wrapped AAC. AudioQueue takes the AAC payload.
+static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer) {
+    AudioQueueFreeBuffer(queue, buffer);
+    dispatch_semaphore_signal((__bridge dispatch_semaphore_t)context);
+}
+
+@interface PreviewAudio : NSObject
+- (BOOL)enqueue:(NSData *)payload;
+- (void)finish;
+@end
+
+@implementation PreviewAudio {
+    AudioQueueRef _queue;
+    dispatch_semaphore_t _slots;
+    BOOL _started;
+    BOOL _sessionActive;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) _slots = dispatch_semaphore_create(16);
+    return self;
+}
+
+- (void)dealloc {
+    if (_queue) AudioQueueDispose(_queue, true);
+    if (_sessionActive) [AVAudioSession.sharedInstance setActive:NO
+        withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:NULL];
+}
+
+- (BOOL)configureWithProfile:(unsigned)profile rateIndex:(unsigned)rateIndex channels:(unsigned)channels {
+    static const double rates[] = {96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350};
+    if (profile != 2 || rateIndex >= sizeof(rates)/sizeof(rates[0]) || !channels || channels > 2) return NO;
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    if (![session setCategory:AVAudioSessionCategoryPlayback error:NULL] ||
+        ![session setActive:YES error:NULL]) return NO;
+    _sessionActive = YES;
+    AudioStreamBasicDescription format = {
+        .mSampleRate = rates[rateIndex],
+        .mFormatID = kAudioFormatMPEG4AAC,
+        .mFramesPerPacket = 1024,
+        .mChannelsPerFrame = channels
+    };
+    if (AudioQueueNewOutput(&format, previewAudioPlayed, (__bridge void *)_slots, NULL, NULL, 0, &_queue) != noErr) return NO;
+    uint8_t config[] = {(uint8_t)((profile << 3) | (rateIndex >> 1)),
+        (uint8_t)(((rateIndex & 1) << 7) | (channels << 3))};
+    AudioQueueSetProperty(_queue, kAudioQueueProperty_MagicCookie, config, sizeof(config));
+    return YES;
+}
+
+- (BOOL)enqueue:(NSData *)payload {
+    const uint8_t *bytes = payload.bytes;
+    if (payload.length < 7 || bytes[0] != 0xff || (bytes[1] & 0xf6) != 0xf0) return NO;
+    unsigned headerLength = (bytes[1] & 1) ? 7 : 9;
+    unsigned frameLength = ((bytes[3] & 3) << 11) | (bytes[4] << 3) | (bytes[5] >> 5);
+    if (frameLength <= headerLength || frameLength > payload.length) return NO;
+    if (!_queue && ![self configureWithProfile:(bytes[2] >> 6) + 1
+                 rateIndex:(bytes[2] >> 2) & 15 channels:((bytes[2] & 1) << 2) | (bytes[3] >> 6)]) return NO;
+    if (dispatch_semaphore_wait(_slots, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC))) return NO;
+    unsigned packetLength = frameLength - headerLength;
+    AudioQueueBufferRef buffer = NULL;
+    OSStatus status = AudioQueueAllocateBuffer(_queue, packetLength, &buffer);
+    if (status == noErr) {
+        memcpy(buffer->mAudioData, bytes + headerLength, packetLength);
+        buffer->mAudioDataByteSize = packetLength;
+        AudioStreamPacketDescription packet = {.mDataByteSize = packetLength};
+        status = AudioQueueEnqueueBuffer(_queue, buffer, 1, &packet);
+        if (status != noErr) AudioQueueFreeBuffer(_queue, buffer);
+    }
+    if (status != noErr) {
+        dispatch_semaphore_signal(_slots);
+        return NO;
+    }
+    if (!_started) _started = AudioQueueStart(_queue, NULL) == noErr;
+    return _started;
+}
+
+- (void)finish {
+    if (_started) {
+        AudioQueueStop(_queue, false);
+        for (NSUInteger slot = 0; slot < 16; slot++) {
+            if (dispatch_semaphore_wait(_slots, dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC))) break;
+        }
+    }
+}
+@end
+
 @interface ClipPreview : UIViewController
 @property(nonatomic,copy) NSString *clipID;
 @property(nonatomic,copy) dispatch_block_t openOriginal;
@@ -225,6 +313,8 @@ static dispatch_queue_t previewQueue(void) {
     uint32_t firstPTS = 0;
     NSTimeInterval playbackStart = 0;
     BOOL displayed = NO;
+    BOOL audioPlaying = NO;
+    PreviewAudio *audio = [PreviewAudio new];
     while (!self.stopped) {
         @autoreleasepool {
             uint8_t header[20];
@@ -233,32 +323,42 @@ static dispatch_queue_t previewQueue(void) {
             uint32_t length = previewWord(header + 8);
             uint32_t pts = previewWord(header + 12);
             if (type == 127) continue;
-            if (type == 128 && displayed) return @"Preview ended.";
+            if (type == 128 && displayed) {
+                [audio finish];
+                return @"Preview ended.";
+            }
             if ((type != 0 && type != 1) || !length || length > 4 * 1024 * 1024) break;
             NSMutableData *payload = [NSMutableData dataWithLength:length];
             if (![self readBytes:payload.mutableBytes length:length socket:socketFD]) break;
-            if (type == 1) continue;
-            UIImage *frame = [UIImage imageWithData:payload];
-            if (!frame) continue;
             NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-            if (!displayed || pts < firstPTS) {
+            if (!playbackStart || pts < firstPTS) {
                 firstPTS = pts;
-                playbackStart = now;
+                playbackStart = now + 0.10;
             }
             NSTimeInterval frameTime = (pts - firstPTS) / 90000.0;
-            NSTimeInterval delay = playbackStart + frameTime - now;
-            if (delay < -0.5 || delay > 2) {
+            NSTimeInterval target = playbackStart + frameTime;
+            if (target - now < -0.5 || target - now > 2) {
                 playbackStart = now - frameTime;
-                delay = 0;
+                target = now;
             }
+            // Give the decoder a little audio ahead of the display deadline.
+            if (type == 1) target -= 0.08;
+            NSTimeInterval delay = target - now;
             while (delay > 0 && !self.stopped) {
                 [NSThread sleepForTimeInterval:MIN(0.05, delay)];
-                delay = playbackStart + frameTime - NSProcessInfo.processInfo.systemUptime;
+                delay = target - NSProcessInfo.processInfo.systemUptime;
             }
+            if (self.stopped) break;
+            if (type == 1) {
+                if ([audio enqueue:payload]) audioPlaying = YES;
+                continue;
+            }
+            UIImage *frame = [UIImage imageWithData:payload];
+            if (!frame) continue;
             dispatch_sync(dispatch_get_main_queue(), ^{
                 if (!self.stopped) {
                     self.picture.image = frame;
-                    self.message.text = @"Video preview · Full video includes audio";
+                    self.message.text = audioPlaying ? @"Streaming recording" : @"Recording preview";
                 }
             });
             displayed = YES;

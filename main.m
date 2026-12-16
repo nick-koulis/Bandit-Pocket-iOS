@@ -110,6 +110,16 @@ static BOOL streamControl(BOOL start) {
 }
 @end
 
+@interface RecordingPlayer : AVPlayerViewController
+@property(nonatomic,strong) NSURL *movie;
+@end
+
+@implementation RecordingPlayer
+- (void)dealloc {
+    if (_movie) [NSFileManager.defaultManager removeItemAtURL:_movie error:NULL];
+}
+@end
+
 @interface Clips : UITableViewController
 @property(nonatomic,copy) NSArray *clips;
 @property(nonatomic) NSUInteger generation;
@@ -155,10 +165,48 @@ static BOOL streamControl(BOOL start) {
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)index {
     [table deselectRowAtIndexPath:index animated:YES];
-    NSString *identifier=[self.clips[index.row][@"id"] stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet];
-    NSURL *url=endpoint([NSString stringWithFormat:@"videos/%@/contents",identifier]);
-    AVPlayerViewController *screen=[AVPlayerViewController new]; screen.player=[AVPlayer playerWithURL:url];
-    [self presentViewController:screen animated:YES completion:^{ [screen.player play]; }];
+    NSString *identifier = [self.clips[index.row][@"id"] stringByAddingPercentEncodingWithAllowedCharacters:
+        [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"]];
+    NSURL *url = endpoint([NSString stringWithFormat:@"videos/%@/contents", identifier]);
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    [request setValue:@"application/octet-stream" forHTTPHeaderField:@"Accept"];
+    UIAlertController *progress = [UIAlertController alertControllerWithTitle:@"Loading recording…"
+        message:@"Keep your iPhone connected to the Bandit Wi-Fi." preferredStyle:UIAlertControllerStyleAlert];
+    __weak UIAlertController *weakProgress = progress;
+    NSURLSessionDownloadTask *download = [NSURLSession.sharedSession downloadTaskWithRequest:request
+        completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+        NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+        NSError *fileError = nil;
+        NSURL *movie = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+            URLByAppendingPathComponent:[NSString stringWithFormat:@"Bandit-%@.mp4", NSUUID.UUID.UUIDString]];
+        BOOL saved = !error && location && status == 200 &&
+            [NSFileManager.defaultManager moveItemAtURL:location toURL:movie error:&fileError];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIAlertController *dialog = weakProgress;
+            if (error.code == NSURLErrorCancelled || !dialog.presentingViewController) {
+                if (saved) [NSFileManager.defaultManager removeItemAtURL:movie error:NULL];
+                return;
+            }
+            [dialog dismissViewControllerAnimated:YES completion:^{
+                if (!saved) {
+                    NSString *message = error.localizedDescription ?: fileError.localizedDescription ?:
+                        [NSString stringWithFormat:@"The camera returned HTTP %ld.", (long)status];
+                    UIAlertController *failure = [UIAlertController alertControllerWithTitle:@"Couldn’t load recording"
+                        message:message preferredStyle:UIAlertControllerStyleAlert];
+                    [failure addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [self presentViewController:failure animated:YES completion:nil];
+                    return;
+                }
+                RecordingPlayer *screen = [RecordingPlayer new];
+                screen.movie = movie;
+                screen.player = [AVPlayer playerWithURL:movie];
+                [self presentViewController:screen animated:YES completion:^{ [screen.player play]; }];
+            }];
+        });
+    }];
+    [progress addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel
+        handler:^(UIAlertAction *action) { [download cancel]; }]];
+    [self presentViewController:progress animated:YES completion:^{ [download resume]; }];
 }
 @end
 @interface App : UIResponder <UIApplicationDelegate>

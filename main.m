@@ -271,6 +271,86 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
 }
 @end
 
+// The camera groups recorded samples by offset_msecs.
+static NSNumber *finiteNumber(id value) {
+    return [value isKindOfClass:NSNumber.class] && isfinite([value doubleValue]) ? value : nil;
+}
+
+static void collectTelemetry(id input, NSMutableArray *speed, NSMutableArray *acceleration, NSUInteger depth) {
+    if (depth > 5) return;
+    if ([input isKindOfClass:NSArray.class]) {
+        for (id entry in input) collectTelemetry(entry, speed, acceleration, depth + 1);
+        return;
+    }
+    if (![input isKindOfClass:NSDictionary.class]) return;
+    NSDictionary *row = input;
+    NSNumber *timestamp = finiteNumber(row[@"offset_msecs"]);
+    if (!timestamp) {
+        for (NSString *key in @[@"items", @"samples", @"sensors", @"sensor_data", @"data"]) {
+            if (row[key]) collectTelemetry(row[key], speed, acceleration, depth + 1);
+        }
+        return;
+    }
+    if (timestamp.doubleValue < 0) return;
+    NSNumber *time = @(timestamp.doubleValue / 1000.0);
+    id gps = row[@"gnss"];
+    if ([gps isKindOfClass:NSArray.class]) {
+        for (id fix in [gps reverseObjectEnumerator]) {
+            if (![fix isKindOfClass:NSDictionary.class]) continue;
+            NSNumber *metersPerSecond = finiteNumber(fix[@"speed_mps"]);
+            BOOL valid = [fix[@"mode"] isEqual:@"2D"] || [fix[@"mode"] isEqual:@"3D"];
+            id value = valid && metersPerSecond && metersPerSecond.doubleValue >= 0
+                ? @(metersPerSecond.doubleValue * 3.6) : NSNull.null;
+            [speed addObject:@{@"time":time, @"value":value}];
+            break;
+        }
+    }
+    id vectors = row[@"accel_mg"];
+    if ([vectors isKindOfClass:NSArray.class]) {
+        double sum = 0;
+        NSUInteger count = 0;
+        for (id vector in vectors) {
+            if (![vector isKindOfClass:NSArray.class] || [vector count] != 3) continue;
+            NSNumber *x = finiteNumber(vector[0]), *y = finiteNumber(vector[1]), *z = finiteNumber(vector[2]);
+            if (!x || !y || !z) continue;
+            double load = hypot(hypot(x.doubleValue, y.doubleValue), z.doubleValue) / 1000.0;
+            if (!isfinite(load)) continue;
+            sum += load;
+            count++;
+        }
+        if (count) [acceleration addObject:@{@"time":time, @"value":@(sum / count)}];
+    }
+}
+
+static NSArray *telemetryFromData(NSData *data) {
+    NSMutableArray *speed = [NSMutableArray array], *acceleration = [NSMutableArray array];
+    id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (json) {
+        collectTelemetry(json, speed, acceleration, 0);
+    } else if (data.length) {
+        NSString *lines = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        [lines enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
+            id row = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
+            collectTelemetry(row, speed, acceleration, 0);
+        }];
+    }
+    NSSortDescriptor *order = [NSSortDescriptor sortDescriptorWithKey:@"time" ascending:YES];
+    [speed sortUsingDescriptors:@[order]];
+    [acceleration sortUsingDescriptors:@[order]];
+    return @[speed, acceleration];
+}
+
+static NSNumber *telemetryValue(NSArray<NSDictionary *> *series, NSTimeInterval position) {
+    NSUInteger left = 0, right = series.count;
+    while (left < right) {
+        NSUInteger middle = left + (right - left) / 2;
+        if ([series[middle][@"time"] doubleValue] <= position) left = middle + 1;
+        else right = middle;
+    }
+    if (left == 0 || position - [series[left - 1][@"time"] doubleValue] > 3) return nil;
+    return finiteNumber(series[left - 1][@"value"]);
+}
+
 @interface ClipPreview : UIViewController
 @property(nonatomic,copy) NSString *clipID;
 @property(nonatomic) double frameRate;
@@ -280,6 +360,11 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
 @property(nonatomic,strong) UISlider *progress;
 @property(nonatomic,strong) UILabel *timeLabel;
 @property(nonatomic) NSInteger displayedSecond;
+@property(nonatomic,strong) UILabel *telemetryLabel;
+@property(nonatomic,strong) NSURLSessionDataTask *telemetryTask;
+@property(nonatomic,copy) NSArray *telemetry;
+@property(nonatomic) NSInteger telemetryTick;
+@property(nonatomic) NSTimeInterval shownPosition;
 @property(nonatomic,strong) UIImageView *picture;
 @property(nonatomic,strong) UILabel *message;
 @end
@@ -311,7 +396,14 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     self.timeLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
     self.timeLabel.textColor = UIColor.lightGrayColor;
     self.timeLabel.textAlignment = NSTextAlignmentCenter;
-    UIStackView *layout = [[UIStackView alloc] initWithArrangedSubviews:@[self.picture,self.message,self.progress,self.timeLabel]];
+    self.telemetryLabel = [UILabel new];
+    self.telemetryLabel.text = @"Reading recorded telemetry…";
+    self.telemetryLabel.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightSemibold];
+    self.telemetryLabel.textColor = UIColor.systemTealColor;
+    self.telemetryLabel.textAlignment = NSTextAlignmentCenter;
+    self.telemetryLabel.numberOfLines = 0;
+    self.telemetryTick = -1;
+    UIStackView *layout = [[UIStackView alloc] initWithArrangedSubviews:@[self.picture,self.telemetryLabel,self.message,self.progress,self.timeLabel]];
     layout.axis = UILayoutConstraintAxisVertical;
     layout.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:layout];
@@ -325,10 +417,53 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(background:)
         name:UIApplicationDidEnterBackgroundNotification object:nil];
     [self startAtOffset:0];
+    [self loadTelemetry];
+}
+
+- (void)loadTelemetry {
+    NSString *identifier = [self.clipID stringByAddingPercentEncodingWithAllowedCharacters:
+        [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"]];
+    NSURL *url = endpoint([NSString stringWithFormat:@"videos/%@/sensors", identifier]);
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 12;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    __weak typeof(self) weakSelf = self;
+    self.telemetryTask = [NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (error.code == NSURLErrorCancelled) return;
+        NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+        NSArray *samples = (!error && status == 200) ? telemetryFromData(data) : @[@[], @[]];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ClipPreview *preview = weakSelf;
+            preview.telemetry = samples;
+            preview.telemetryTick = -1;
+            [preview showTelemetryAt:preview.shownPosition];
+        });
+    }];
+    [self.telemetryTask resume];
+}
+
+- (void)showTelemetryAt:(NSTimeInterval)position {
+    self.shownPosition = position;
+    if (!self.telemetry) return;
+    NSArray *speedSamples = self.telemetry[0], *loadSamples = self.telemetry[1];
+    if (!speedSamples.count && !loadSamples.count) {
+        self.telemetryLabel.text = @"No recorded speed or G-force available.";
+        return;
+    }
+    NSInteger tick = (NSInteger)(position * 5);
+    if (tick == self.telemetryTick) return;
+    self.telemetryTick = tick;
+    NSNumber *speed = telemetryValue(speedSamples, position);
+    NSNumber *load = telemetryValue(loadSamples, position);
+    NSString *speedText = speed ? [NSString stringWithFormat:@"%.0f", speed.doubleValue] : @"—";
+    NSString *loadText = load ? [NSString stringWithFormat:@"%.2f", load.doubleValue] : @"—";
+    self.telemetryLabel.text = [NSString stringWithFormat:@"GPS %@ km/h   ·   Total %@ g", speedText, loadText];
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
+    [self.telemetryTask cancel];
     self.playbackGeneration++;
 }
 
@@ -359,6 +494,7 @@ static void previewAudioPlayed(void *context, AudioQueueRef queue, AudioQueueBuf
     if (self.progress.isTracking) return;
     NSTimeInterval position = self.duration > 0 ? MIN(seconds, self.duration) : seconds;
     if (self.duration > 0) self.progress.value = position;
+    [self showTelemetryAt:position];
     NSInteger whole = (NSInteger)position;
     if (self.displayedSecond == whole) return;
     self.displayedSecond = whole;

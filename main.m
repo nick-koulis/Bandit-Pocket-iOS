@@ -402,7 +402,65 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     return series[left - 1];
 }
 
+// A 1 g circle in the calibrated horizontal plane. The side axis
+// is up cross forward (left), while UIKit's x increases to the right.
+@interface RallyDial : UIView
+@property(nonatomic,strong) UIView *ball;
+@end
+
+@implementation RallyDial
+- (instancetype)init {
+    if ((self = [super initWithFrame:CGRectMake(0,0,100,100)])) {
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+        self.hidden = YES;
+        self.ball = [[UIView alloc] initWithFrame:CGRectMake(44,44,12,12)];
+        self.ball.layer.cornerRadius = 6;
+        self.ball.layer.borderWidth = 1.5;
+        self.ball.layer.borderColor = UIColor.whiteColor.CGColor;
+        self.ball.backgroundColor = UIColor.systemTealColor;
+        [self addSubview:self.ball];
+    }
+    return self;
+}
+- (void)drawRect:(CGRect)rect {
+    [[UIColor colorWithWhite:0 alpha:0.72] setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:self.bounds] fill];
+    [[UIColor colorWithWhite:1 alpha:0.42] setStroke];
+    UIBezierPath *grid = [UIBezierPath bezierPath];
+    [grid moveToPoint:CGPointMake(12,50)];
+    [grid addLineToPoint:CGPointMake(88,50)];
+    [grid moveToPoint:CGPointMake(50,12)];
+    [grid addLineToPoint:CGPointMake(50,88)];
+    [grid appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(31,31,38,38)]];
+    [grid stroke];
+    [UIColor.whiteColor setStroke];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(12,12,76,76)] stroke];
+    NSDictionary *style = @{NSFontAttributeName:[UIFont boldSystemFontOfSize:9],
+                            NSForegroundColorAttributeName:UIColor.whiteColor};
+    [@"1g" drawAtPoint:CGPointMake(44,1) withAttributes:style];
+    [@"BRAKE" drawAtPoint:CGPointMake(34,88) withAttributes:style];
+}
+- (void)showForward:(double)f left:(double)l animated:(BOOL)animated {
+    double magnitude = hypot(f,l);
+    if (!isfinite(magnitude)) { self.hidden = YES; return; }
+    CGFloat scale = 38.0 / MAX(1.0, magnitude);
+    CGPoint target = CGPointMake(50-l*scale,50-f*scale);
+    self.ball.backgroundColor = magnitude > 1 ? UIColor.systemOrangeColor : UIColor.systemTealColor;
+    if (self.hidden || !animated) {
+        [self.ball.layer removeAllAnimations];
+        self.ball.center = target;
+    } else if (!CGPointEqualToPoint(self.ball.center,target)) {
+        [UIView animateWithDuration:0.10 delay:0
+            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveLinear
+            animations:^{ self.ball.center = target; } completion:nil];
+    }
+    self.hidden = NO;
+}
+@end
+
 @interface ClipPreview : UIViewController
+@property(nonatomic,strong) RallyDial *dial;
 @property(nonatomic,copy) NSString *clipID;
 @property(nonatomic) double frameRate;
 @property(nonatomic,copy) dispatch_block_t openOriginal;
@@ -438,6 +496,8 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
         initWithTitle:@"Full video" style:UIBarButtonItemStylePlain target:self action:@selector(fullVideo)];
     self.picture = [UIImageView new];
     self.picture.contentMode = UIViewContentModeScaleAspectFit;
+    self.dial = [RallyDial new];
+    [self.picture addSubview:self.dial];
     [self.picture setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisVertical];
     self.message = [UILabel new];
     self.message.text = @"Connecting to the camera…";
@@ -488,6 +548,14 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     [self loadTelemetry];
 }
 
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat size = MIN(100, MIN(self.picture.bounds.size.width * 0.30,
+                                MAX(0, self.picture.bounds.size.height - 12)));
+    self.dial.transform = CGAffineTransformMakeScale(size/100, size/100);
+    self.dial.center = CGPointMake(6 + size/2, 6 + size/2);
+}
+
 - (void)loadTelemetry {
     NSString *identifier = [self.clipID stringByAddingPercentEncodingWithAllowedCharacters:
         [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"]];
@@ -519,7 +587,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
         self.telemetryLabel.text = @"No recorded speed or G-force available.";
         return;
     }
-    NSInteger tick = (NSInteger)(position * 5);
+    NSInteger tick = (NSInteger)(position * 10);
     if (tick == self.telemetryTick) return;
     self.telemetryTick = tick;
     NSNumber *speed = finiteNumber(telemetrySample(speedSamples, position)[@"value"]);
@@ -536,8 +604,14 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
         readGVector(self.gCalibration[@"forward"], &forward) &&
         readGVector(self.gCalibration[@"side"], &side)) {
         GVector relative = gSubtract(current, baseline);
-        braking = [NSString stringWithFormat:@"%.2f", MAX(0, -gDot(relative, forward))];
-        cornering = [NSString stringWithFormat:@"%.2f", fabs(gDot(relative, side))];
+        double longitudinal = gDot(relative, forward), lateral = gDot(relative, side);
+        braking = [NSString stringWithFormat:@"%.2f", MAX(0, -longitudinal)];
+        cornering = [NSString stringWithFormat:@"%.2f", fabs(lateral)];
+        if (self.frameReady) {
+            [self.dial showForward:longitudinal left:lateral animated:self.playing];
+        } else self.dial.hidden = YES;
+    } else {
+        self.dial.hidden = YES;
     }
     self.telemetryLabel.text = [NSString stringWithFormat:
         @"GPS %@ km/h   ·   Total %@ g\nBraking %@ g   ·   Cornering %@ g", speedText, loadText, braking, cornering];
@@ -652,6 +726,10 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
 
 - (void)setPlaybackActive:(BOOL)playing {
     self.playing = playing;
+    if (!playing && self.frameReady) {
+        self.telemetryTick = -1;
+        [self showTelemetryAt:self.shownPosition];
+    }
     [self.playbackButton setTitle:(playing ? @"Pause" : @"Play") forState:UIControlStateNormal];
 }
 
@@ -669,6 +747,8 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     [self setPlaybackActive:!singleFrame];
     self.reachedEnd = NO;
     self.frameReady = NO;
+    self.dial.hidden = YES;
+    self.telemetryTick = -1;
     self.calibrationButton.enabled = NO;
     NSUInteger generation = ++self.playbackGeneration;
     self.displayedSecond = -1;

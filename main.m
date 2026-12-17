@@ -409,8 +409,8 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
 @end
 
 @implementation RallyDial
-- (instancetype)init {
-    if ((self = [super initWithFrame:CGRectMake(0,0,100,100)])) {
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
         self.opaque = NO;
         self.userInteractionEnabled = NO;
         self.hidden = YES;
@@ -496,8 +496,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
         initWithTitle:@"Full video" style:UIBarButtonItemStylePlain target:self action:@selector(fullVideo)];
     self.picture = [UIImageView new];
     self.picture.contentMode = UIViewContentModeScaleAspectFit;
-    self.dial = [RallyDial new];
-    [self.picture addSubview:self.dial];
+    self.dial = [[RallyDial alloc] initWithFrame:CGRectMake(0, 0, 100, 100)];
     [self.picture setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisVertical];
     self.message = [UILabel new];
     self.message.text = @"Connecting to the camera…";
@@ -535,6 +534,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     layout.axis = UILayoutConstraintAxisVertical;
     layout.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:layout];
+    [self.view addSubview:self.dial];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [layout.topAnchor constraintEqualToAnchor:safe.topAnchor],
@@ -550,10 +550,20 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    CGFloat size = MIN(100, MIN(self.picture.bounds.size.width * 0.30,
-                                MAX(0, self.picture.bounds.size.height - 12)));
-    self.dial.transform = CGAffineTransformMakeScale(size/100, size/100);
-    self.dial.center = CGPointMake(6 + size/2, 6 + size/2);
+    [self positionDial];
+}
+
+- (void)positionDial {
+    CGSize imageSize = self.picture.image.size;
+    CGRect playerBounds = self.picture.bounds;
+    if (CGSizeEqualToSize(imageSize, CGSizeZero) || CGRectIsEmpty(playerBounds)) return;
+
+    CGRect imageRect = AVMakeRectWithAspectRatioInsideRect(imageSize, playerBounds);
+    CGRect video = [self.picture convertRect:imageRect toView:self.view];
+    CGFloat size = MIN(100, 0.40 * MIN(CGRectGetWidth(video), CGRectGetHeight(video)));
+    self.dial.transform = CGAffineTransformMakeScale(size / 100, size / 100);
+    self.dial.center = CGPointMake(CGRectGetMinX(video) + 8 + size / 2,
+                                   CGRectGetMinY(video) + 8 + size / 2);
 }
 
 - (void)loadTelemetry {
@@ -608,6 +618,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
         braking = [NSString stringWithFormat:@"%.2f", MAX(0, -longitudinal)];
         cornering = [NSString stringWithFormat:@"%.2f", fabs(lateral)];
         if (self.frameReady) {
+            if (self.dial.hidden) [self positionDial];
             [self.dial showForward:longitudinal left:lateral animated:self.playing];
         } else self.dial.hidden = YES;
     } else {

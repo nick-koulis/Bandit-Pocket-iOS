@@ -402,7 +402,31 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     return series[left - 1];
 }
 
-// A 1 g circle in the calibrated horizontal plane. The side axis
+// First sustained movement after a confirmed stop. Times are clip seconds.
+static NSNumber *firstMovement(NSArray *series) {
+    double stop=-1, start=-1, last=-1, armed=-1;
+    for (NSDictionary *row in series) {
+        double t=[row[@"time"] doubleValue];
+        NSNumber *speed=finiteNumber(row[@"value"]);
+        if (t-last>2.5 || !speed) stop=start=armed=-1;
+        last=t;
+        if (!speed) continue;
+        if (speed.doubleValue<=2) {
+            if (stop<0) stop=t;
+            if (t-stop>=1) armed=t;
+            start=-1;
+        } else {
+            stop=-1;
+            if (armed<0 || t-armed>8) continue;
+            if (speed.doubleValue<5) { start=-1; continue; }
+            if (start<0) start=t;
+            if (t-start>=1) return @(start);
+        }
+    }
+    return nil;
+}
+
+// Four rings at 0.5 g intervals. The side axis
 // is up cross forward (left), while UIKit's x increases to the right.
 @interface RallyDial : UIView
 @property(nonatomic,strong) UIView *ball;
@@ -416,9 +440,9 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
         self.hidden = YES;
         self.ball = [[UIView alloc] initWithFrame:CGRectMake(44,44,12,12)];
         self.ball.layer.cornerRadius = 6;
-        self.ball.layer.borderWidth = 1.5;
+        self.ball.layer.borderWidth = 0.8;
         self.ball.layer.borderColor = UIColor.whiteColor.CGColor;
-        self.ball.backgroundColor = UIColor.systemTealColor;
+        self.ball.backgroundColor = [UIColor colorWithRed:1 green:0.035 blue:0.06 alpha:1];
         [self addSubview:self.ball];
     }
     return self;
@@ -432,21 +456,30 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     [grid addLineToPoint:CGPointMake(88,50)];
     [grid moveToPoint:CGPointMake(50,12)];
     [grid addLineToPoint:CGPointMake(50,88)];
-    [grid appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(31,31,38,38)]];
+    for (NSInteger i=1;i<=4;i++) {
+        CGFloat r=9*i;
+        [grid appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(50-r,50-r,2*r,2*r)]];
+    }
+    grid.lineWidth=0.8;
     [grid stroke];
     [UIColor.whiteColor setStroke];
-    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(12,12,76,76)] stroke];
+    UIBezierPath *axes=[UIBezierPath bezierPath];
+    [axes moveToPoint:CGPointMake(14,50)]; [axes addLineToPoint:CGPointMake(86,50)];
+    [axes moveToPoint:CGPointMake(50,14)]; [axes addLineToPoint:CGPointMake(50,86)];
+    [axes stroke];
     NSDictionary *style = @{NSFontAttributeName:[UIFont boldSystemFontOfSize:9],
                             NSForegroundColorAttributeName:UIColor.whiteColor};
-    [@"1g" drawAtPoint:CGPointMake(44,1) withAttributes:style];
-    [@"BRAKE" drawAtPoint:CGPointMake(34,88) withAttributes:style];
+    [@"2G" drawAtPoint:CGPointMake(44,2) withAttributes:style];
+    [@"−2" drawAtPoint:CGPointMake(1,44) withAttributes:style];
+    [@"2" drawAtPoint:CGPointMake(90,44) withAttributes:style];
+    [@"−2" drawAtPoint:CGPointMake(44,87) withAttributes:style];
 }
 - (void)showForward:(double)f left:(double)l animated:(BOOL)animated {
     double magnitude = hypot(f,l);
     if (!isfinite(magnitude)) { self.hidden = YES; return; }
-    CGFloat scale = 38.0 / MAX(1.0, magnitude);
+    CGFloat scale = 36.0 / MAX(2.0, magnitude);
     CGPoint target = CGPointMake(50-l*scale,50-f*scale);
-    self.ball.backgroundColor = magnitude > 1 ? UIColor.systemOrangeColor : UIColor.systemTealColor;
+
     if (self.hidden || !animated) {
         [self.ball.layer removeAllAnimations];
         self.ball.center = target;
@@ -470,6 +503,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
 @property(nonatomic,strong) UILabel *timeLabel;
 @property(nonatomic) NSInteger displayedSecond;
 @property(nonatomic,strong) UILabel *telemetryLabel;
+@property(nonatomic,strong) NSNumber *movementTime;
 @property(nonatomic,strong) NSURLSessionDataTask *telemetryTask;
 @property(nonatomic,copy) NSArray *telemetry;
 @property(nonatomic) NSInteger telemetryTick;
@@ -560,7 +594,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
 
     CGRect imageRect = AVMakeRectWithAspectRatioInsideRect(imageSize, playerBounds);
     CGRect video = [self.picture convertRect:imageRect toView:self.view];
-    CGFloat size = MIN(100, 0.40 * MIN(CGRectGetWidth(video), CGRectGetHeight(video)));
+    CGFloat size = MIN(128, 0.49 * MIN(CGRectGetWidth(video), CGRectGetHeight(video)));
     self.dial.transform = CGAffineTransformMakeScale(size / 100, size / 100);
     self.dial.center = CGPointMake(CGRectGetMinX(video) + 8 + size / 2,
                                    CGRectGetMinY(video) + 8 + size / 2);
@@ -582,6 +616,7 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
         dispatch_async(dispatch_get_main_queue(), ^{
             ClipPreview *preview = weakSelf;
             preview.telemetry = samples;
+            preview.movementTime = firstMovement(samples[0]);
             preview.telemetryTick = -1;
             [preview showTelemetryAt:preview.shownPosition];
         });
@@ -602,12 +637,12 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
     self.telemetryTick = tick;
     NSNumber *speed = finiteNumber(telemetrySample(speedSamples, position)[@"value"]);
     NSDictionary *sample = telemetrySample(loadSamples, position);
-    NSNumber *load = finiteNumber(sample[@"value"]);
+
     NSString *speedText = speed ? [NSString stringWithFormat:@"%.0f", speed.doubleValue] : @"—";
-    NSString *loadText = load ? [NSString stringWithFormat:@"%.2f", load.doubleValue] : @"—";
+
     self.calibrationButton.hidden = loadSamples.count == 0;
     self.calibrationButton.enabled = self.frameReady;
-    NSString *braking = @"—", *cornering = @"—";
+
     GVector current, baseline, forward, side;
     if (readGVector(sample[@"vector"], &current) &&
         readGVector(self.gCalibration[@"baseline"], &baseline) &&
@@ -615,17 +650,29 @@ static NSDictionary *telemetrySample(NSArray<NSDictionary *> *series, NSTimeInte
         readGVector(self.gCalibration[@"side"], &side)) {
         GVector relative = gSubtract(current, baseline);
         double longitudinal = gDot(relative, forward), lateral = gDot(relative, side);
-        braking = [NSString stringWithFormat:@"%.2f", MAX(0, -longitudinal)];
-        cornering = [NSString stringWithFormat:@"%.2f", fabs(lateral)];
+
+
         if (self.frameReady) {
             if (self.dial.hidden) [self positionDial];
             [self.dial showForward:longitudinal left:lateral animated:self.playing];
+            self.dial.ball.alpha = 1;
         } else self.dial.hidden = YES;
     } else {
-        self.dial.hidden = YES;
+        self.dial.hidden = !self.frameReady || !loadSamples.count;
+        if (!self.dial.hidden) {
+            [self positionDial];
+            [self.dial.ball.layer removeAllAnimations];
+            self.dial.ball.center = CGPointMake(50,50);
+            self.dial.ball.alpha = 0.35;
+        }
     }
-    self.telemetryLabel.text = [NSString stringWithFormat:
-        @"GPS %@ km/h   ·   Total %@ g\nBraking %@ g   ·   Cornering %@ g", speedText, loadText, braking, cornering];
+    NSString *status = !loadSamples.count ? @"" : !sample ? @"  ·  No G data" :
+        self.dial.ball.alpha < 0.5 ? @"  ·  Calibrate G" : @"";
+    if (self.movementTime) {
+        NSInteger seconds = (NSInteger)floor(self.movementTime.doubleValue);
+        status = [status stringByAppendingFormat:@"  ·  Start ≈ %ld:%02ld",(long)(seconds/60),(long)(seconds%60)];
+    }
+    self.telemetryLabel.text = [NSString stringWithFormat:@"GPS %@ km/h%@", speedText,status];
 }
 
 - (void)showCalibrationMessage:(NSString *)message {
